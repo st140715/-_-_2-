@@ -40,3 +40,8 @@ add_test(NAME test_roundtrip_and_equality COMMAND parser_tests test_roundtrip_an
 add_test(NAME test_negative_syntax COMMAND parser_tests test_negative_syntax)
 add_test(NAME test_negative_numbers_and_bounds COMMAND parser_tests test_negative_numbers_and_bounds)
 add_test(NAME test_utf8_and_columns COMMAND parser_tests test_utf8_and_columns)
+
+add_executable(fuzzer_tests tests/test_bytes_and_fuzzer.cpp)
+target_link_libraries(fuzzer_tests PRIVATE jilog)
+add_test(NAME test_byte_convergence COMMAND fuzzer_tests test_byte_convergence)
+add_test(NAME test_mini_fuzzer COMMAND fuzzer_tests test_mini_fuzzer)
