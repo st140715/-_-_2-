@@ -14,6 +14,10 @@
 #include <utility>       // Для std::pair (пара ключ-значение) и std::move (перемещение без копирования)
 #include <variant>       // Для std::variant (безопасное объединение, хранящее одно из 6 значений узла)
 #include <vector>        // Для динамического массива (список элементов и хранение порядка ключей в таблице)
+#include <cerrno>        // Для проверки переполнения при разборе вещественных чисел (ERANGE)
+#include <charconv>      // Для быстрого и строгого перевода строки в целое число std::from_chars
+#include <cmath>         // Для проверки std::isinf и std::abs (границы double по §4.3)
+#include <cstdlib>       // Для std::strtod (перевод строки в double с проверкой диапазона)
 
 namespace jilog { // Весь код библиотеки изолирован в пространстве имён jilog по требованию спеки
 
@@ -278,33 +282,469 @@ public:
 // 3. ЧИТАТЕЛЬ (ЛЕКСЕР + ПАРСЕР, Вариант E = 256, A = 2, B = 0, C = 3)
 // ============================================================================
 
+namespace detail { // Внутренние детали реализации, скрытые от пользователя
+
+class parser_impl {
+public:
+  parser_impl(std::string_view text, std::size_t max_depth)
+      : text_(text), max_depth_(max_depth) {}
+
+  // Главная точка входа: разбирает весь текст и проверяет отсутствие хвостового мусора
+  node parse_root() {
+    skip_ws();
+    if (eof()) {
+      throw syntax_error(pos_, "ожидалось значение, но достигнут конец ввода");
+    }
+    node root = parse_value(1); // Корневой узел всегда имеет уровень глубины 1 (§4.7)
+    skip_ws();
+    if (!eof()) {
+      throw syntax_error(pos_, "недопустимый символ после конца корневого значения");
+    }
+    return root;
+  }
+
+private:
+  std::string_view text_; // Входной текст
+  std::size_t idx_ = 0;   // Текущий индекс в БАЙТАХ
+  position pos_{1, 1};    // Текущая координата в СИМВОЛАХ (строка и столбец с 1)
+  std::size_t max_depth_; // Лимит глубины (по умолчанию 256)
+
+  bool eof() const noexcept { return idx_ >= text_.size(); }
+
+  unsigned char peek_byte() const noexcept {
+    return static_cast<unsigned char>(text_[idx_]);
+  }
+
+  // Пропуск пробельных символов ЖИ-1 (§4.1: пробел, таб, \r, \n)
+  void skip_ws() {
+    while (!eof()) {
+      unsigned char c = peek_byte();
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        advance_ascii();
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Сдвиг на 1 однобайтовый ASCII-символ с обновлением координат (§4.2)
+  void advance_ascii() noexcept {
+    char c = text_[idx_++];
+    if (c == '\n') {
+      pos_.line += 1;
+      pos_.column = 1;
+    } else if (c == '\r') {
+      // По §4.2 символ \r не сдвигает столбец
+    } else {
+      pos_.column += 1;
+    }
+  }
+
+  // Читает один символ UTF-8 (1..4 байта), проверяет валидность по RFC 3629 и сдвигает столбец на +1
+  void advance_utf8_char(std::string& out) {
+    position char_pos = pos_;
+    unsigned char b0 = peek_byte();
+
+    if (b0 < 0x80) {
+      out.push_back(static_cast<char>(b0));
+      advance_ascii();
+      return;
+    }
+
+    std::size_t len = 0;
+    std::uint32_t codepoint = 0;
+    if ((b0 & 0xE0) == 0xC0) {
+      len = 2;
+      codepoint = b0 & 0x1F;
+      if (codepoint < 0x02) throw syntax_error(char_pos, "недопустимая overlong UTF-8 последовательность");
+    } else if ((b0 & 0xF0) == 0xE0) {
+      len = 3;
+      codepoint = b0 & 0x0F;
+    } else if ((b0 & 0xF8) == 0xF0) {
+      len = 4;
+      codepoint = b0 & 0x07;
+    } else {
+      throw syntax_error(char_pos, "недопустимый стартовый байт UTF-8");
+    }
+
+    if (idx_ + len > text_.size()) {
+      throw syntax_error(char_pos, "недопустимый обрыв многобайтовой последовательности UTF-8");
+    }
+
+    for (std::size_t i = 1; i < len; ++i) {
+      unsigned char bi = static_cast<unsigned char>(text_[idx_ + i]);
+      if ((bi & 0xC0) != 0x80) {
+        throw syntax_error(char_pos, "недопустимый байт продолжения UTF-8");
+      }
+      codepoint = (codepoint << 6) | (bi & 0x3F);
+    }
+
+    // Проверка на overlong кодировку и запрещённые суррогаты в сыром UTF-8
+    if ((len == 3 && codepoint < 0x800) || (len == 4 && codepoint < 0x10000) ||
+        (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) {
+      throw syntax_error(char_pos, "недопустимая кодовая точка UTF-8");
+    }
+
+    out.append(text_.substr(idx_, len));
+    idx_ += len;
+    pos_.column += 1; // Многобайтовый символ Unicode занимает ровно 1 столбец (§4.2)
+  }
+
+  // Переводит числовой код Unicode в байты UTF-8
+  static void append_codepoint_utf8(std::uint32_t cp, std::string& out) {
+    if (cp <= 0x7F) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+
+  // Читает 4 hex-цифры после \u
+  std::uint16_t parse_hex4(position esc_pos) {
+    std::uint16_t val = 0;
+    for (int i = 0; i < 4; ++i) {
+      if (eof()) throw syntax_error(esc_pos, "ожидалось 4 hex-цифры в escape-последовательности");
+      unsigned char c = peek_byte();
+      val <<= 4;
+      if (c >= '0' && c <= '9') val |= (c - '0');
+      else if (c >= 'a' && c <= 'f') val |= (c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F') val |= (c - 'A' + 10);
+      else throw syntax_error(pos_, "недопустимая hex-цифра в \\uXXXX");
+      advance_ascii();
+    }
+    return val;
+  }
+
+  // Разбор строки в двойных кавычках с эскейпами и суррогатными парами (§4.1)
+  std::string parse_string() {
+    position start_pos = pos_;
+    advance_ascii(); // Пропускаем открывающую '"'
+    std::string res;
+
+    while (!eof()) {
+      unsigned char c = peek_byte();
+      if (c == '"') {
+        advance_ascii(); // Пропускаем закрывающую '"'
+        return res;
+      }
+      if (c < 0x20) {
+        throw syntax_error(pos_, "недопустимый управляющий символ внутри строки");
+      }
+      if (c == '\\') {
+        position esc_pos = pos_;
+        advance_ascii(); // Пропускаем '\'
+        if (eof()) throw syntax_error(esc_pos, "ожидался символ после '\\'");
+        unsigned char esc = peek_byte();
+        advance_ascii();
+        switch (esc) {
+          case '"':  res.push_back('"');  break;
+          case '\\': res.push_back('\\'); break;
+          case '/':  res.push_back('/');  break;
+          case 'b':  res.push_back('\b'); break;
+          case 'f':  res.push_back('\f'); break;
+          case 'n':  res.push_back('\n'); break;
+          case 'r':  res.push_back('\r'); break;
+          case 't':  res.push_back('\t'); break;
+          case 'u': {
+            std::uint16_t u1 = parse_hex4(esc_pos);
+            if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+              // Старший суррогат: следом обязан идти младший \uDC00..\uDFFF
+              if (idx_ + 2 > text_.size() || text_[idx_] != '\\' || text_[idx_ + 1] != 'u') {
+                throw syntax_error(esc_pos, "ожидалась вторая часть суррогатной пары \\uDC00-\\uDFFF");
+              }
+              advance_ascii();
+              advance_ascii();
+              std::uint16_t u2 = parse_hex4(esc_pos);
+              if (u2 < 0xDC00 || u2 > 0xDFFF) {
+                throw syntax_error(esc_pos, "недопустимый младший суррогат в паре");
+              }
+              std::uint32_t full_cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+              append_codepoint_utf8(full_cp, res);
+            } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+              throw syntax_error(esc_pos, "недопустимый одиночный младший суррогат");
+            } else {
+              append_codepoint_utf8(u1, res);
+            }
+            break;
+          }
+          default:
+            throw syntax_error(esc_pos, "недопустимая escape-последовательность");
+        }
+      } else {
+        advance_utf8_char(res);
+      }
+    }
+    throw syntax_error(start_pos, "ожидалась закрывающая кавычка '\"'");
+  }
+
+  // Разбор чисел по лексике §4.1 и правилам варианта A = 2 (§4.3)
+  node parse_number() {
+    position start_pos = pos_;
+    std::size_t start_idx = idx_;
+    bool is_float = false;
+
+    // 1. Необязательный знак минус (плюс запрещён по §4.1!)
+    if (!eof() && peek_byte() == '-') {
+      advance_ascii();
+    }
+
+    // 2. Целая часть: либо одиночный '0', либо [1-9][0-9]* (ведущие нули вроде 01 запрещены!)
+    if (eof()) {
+      throw syntax_error(start_pos, "ожидалась цифра в числе");
+    }
+    unsigned char first_digit = peek_byte();
+    if (first_digit == '0') {
+      advance_ascii();
+      if (!eof() && peek_byte() >= '0' && peek_byte() <= '9') {
+        throw syntax_error(pos_, "недопустимый ведущий ноль в числе");
+      }
+    } else if (first_digit >= '1' && first_digit <= '9') {
+      advance_ascii();
+      while (!eof() && peek_byte() >= '0' && peek_byte() <= '9') {
+        advance_ascii();
+      }
+    } else {
+      throw syntax_error(start_pos, "ожидалась цифра в числе");
+    }
+
+    // 3. Необязательная дробная часть: '.' и минимум одна цифра
+    if (!eof() && peek_byte() == '.') {
+      is_float = true;
+      advance_ascii();
+      if (eof() || peek_byte() < '0' || peek_byte() > '9') {
+        throw syntax_error(pos_, "ожидалась цифра после десятичной точки");
+      }
+      while (!eof() && peek_byte() >= '0' && peek_byte() <= '9') {
+        advance_ascii();
+      }
+    }
+
+    // 4. Необязательная экспонента: [eE] [+-]? [0-9]+
+    if (!eof() && (peek_byte() == 'e' || peek_byte() == 'E')) {
+      is_float = true;
+      advance_ascii();
+      if (!eof() && (peek_byte() == '+' || peek_byte() == '-')) {
+        advance_ascii();
+      }
+      if (eof() || peek_byte() < '0' || peek_byte() > '9') {
+        throw syntax_error(pos_, "ожидалась цифра в показателе степени");
+      }
+      while (!eof() && peek_byte() >= '0' && peek_byte() <= '9') {
+        advance_ascii();
+      }
+    }
+
+    std::string_view num_sv = text_.substr(start_idx, idx_ - start_idx);
+
+    // Если нет точки и экспоненты — пробуем разобрать как целое int64_t (включая "-0" -> 0)
+    if (!is_float) {
+      std::int64_t int_val = 0;
+      auto [ptr, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), int_val);
+      if (ec == std::errc() && ptr == num_sv.data() + num_sv.size()) {
+        return node{int_val}; // -0 автоматически превращается в целое 0 по правилу A = 2
+      }
+      // Если целое не влезло в int64_t — по §4.3 трактуем его как вещественное (double)
+    }
+
+    // Разбор вещественного числа через std::strtod с проверкой переполнения (§4.3)
+    std::string num_str(num_sv);
+    errno = 0;
+    char* end_ptr = nullptr;
+    double dbl_val = std::strtod(num_str.c_str(), &end_ptr);
+    if (std::isinf(dbl_val) || (errno == ERANGE && std::abs(dbl_val) > 1.0)) {
+      throw syntax_error(start_pos, "недопустимое число: выход за пределы диапазона double");
+    }
+    return node{dbl_val}; // При underflow strtod вернёт 0.0 без ошибки (§4.3)
+  }
+
+  // Разбор ключевых слов null, true, false (строго нижний регистр по §4.1)
+  node parse_keyword() {
+    position start_pos = pos_;
+    if (text_.substr(idx_, 4) == "null") {
+      for (int i = 0; i < 4; ++i) advance_ascii();
+      return node{nullptr};
+    }
+    if (text_.substr(idx_, 4) == "true") {
+      for (int i = 0; i < 4; ++i) advance_ascii();
+      return node{true};
+    }
+    if (text_.substr(idx_, 5) == "false") {
+      for (int i = 0; i < 5; ++i) advance_ascii();
+      return node{false};
+    }
+    throw syntax_error(start_pos, "недопустимая лексема (ожидалось значение)");
+  }
+
+  // Разбор списка [ val1, val2 ] с проверкой глубины (§4.7) и запретом висячей запятой (C = 3)
+  node parse_list(std::size_t depth) {
+    position open_pos = pos_;
+    if (depth > max_depth_) {
+      throw syntax_error(open_pos, "недопустимая глубина вложенности (превышен max_depth)");
+    }
+    advance_ascii(); // Пропускаем '['
+    node list_node = node::make_list();
+
+    skip_ws();
+    if (eof()) throw syntax_error(pos_, "ожидалась закрывающая скобка ']'");
+    if (peek_byte() == ']') {
+      advance_ascii(); // Пустой список []
+      return list_node;
+    }
+
+    while (true) {
+      skip_ws();
+      if (eof()) throw syntax_error(pos_, "ожидалось значение в списке");
+      list_node.push_back(parse_value(depth + 1)); // Дочерние элементы на уровень глубже
+
+      skip_ws();
+      if (eof()) throw syntax_error(pos_, "ожидалась запятая ',' или скобка ']'");
+      unsigned char c = peek_byte();
+      if (c == ']') {
+        advance_ascii();
+        return list_node;
+      }
+      if (c == ',') {
+        advance_ascii(); // Пропускаем ',' (висячая запятая запрещена, поэтому дальше обязан идти элемент)
+      } else {
+        throw syntax_error(pos_, "ожидалась запятая ',' или закрывающая скобка ']'");
+      }
+    }
+  }
+
+  // Разбор ключа таблицы: строка в кавычках ИЛИ ключ без кавычек [A-Za-z_][A-Za-z0-9_]* (правило C = 3)
+  std::string parse_table_key() {
+    if (eof()) throw syntax_error(pos_, "ожидался ключ таблицы");
+    unsigned char c = peek_byte();
+    if (c == '"') {
+      return parse_string();
+    }
+    // Правило C = 3: bare key начинается с латинской буквы или '_'
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+      std::string key;
+      while (!eof()) {
+        unsigned char ch = peek_byte();
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_') {
+          key.push_back(static_cast<char>(ch));
+          advance_ascii();
+        } else {
+          break;
+        }
+      }
+      return key;
+    }
+    throw syntax_error(pos_, "ожидался ключ таблицы (строка или идентификатор)");
+  }
+
+  // Разбор таблицы { key : val, ... } (B = 0: дубликат перезаписывает значение)
+  node parse_table(std::size_t depth) {
+    position open_pos = pos_;
+    if (depth > max_depth_) {
+      throw syntax_error(open_pos, "недопустимая глубина вложенности (превышен max_depth)");
+    }
+    advance_ascii(); // Пропускаем '{'
+    node table_node = node::make_table();
+
+    skip_ws();
+    if (eof()) throw syntax_error(pos_, "ожидалась закрывающая скобка '}'");
+    if (peek_byte() == '}') {
+      advance_ascii(); // Пустая таблица {}
+      return table_node;
+    }
+
+    while (true) {
+      skip_ws();
+      std::string key = parse_table_key();
+
+      skip_ws();
+      if (eof() || peek_byte() != ':') {
+        throw syntax_error(pos_, "ожидалось двоеточие ':' после ключа таблицы");
+      }
+      advance_ascii(); // Пропускаем ':'
+
+      skip_ws();
+      if (eof()) throw syntax_error(pos_, "ожидалось значение после ':'");
+      node val = parse_value(depth + 1);
+      table_node.insert(key, std::move(val)); // Правило B = 0 реализовано внутри node::insert
+
+      skip_ws();
+      if (eof()) throw syntax_error(pos_, "ожидалась запятая ',' или скобка '}'");
+      unsigned char c = peek_byte();
+      if (c == '}') {
+        advance_ascii();
+        return table_node;
+      }
+      if (c == ',') {
+        advance_ascii();
+      } else {
+        throw syntax_error(pos_, "ожидалась запятая ',' или закрывающая скобка '}'");
+      }
+    }
+  }
+
+  // Главный диспетчер: определяет тип следующего значения по первому символу
+  node parse_value(std::size_t depth) {
+    skip_ws();
+    if (eof()) {
+      throw syntax_error(pos_, "ожидалось значение, но достигнут конец ввода");
+    }
+    unsigned char c = peek_byte();
+    if (c == '"') return node{parse_string()};
+    if (c == '[') return parse_list(depth);
+    if (c == '{') return parse_table(depth);
+    if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
+    if (c >= 'a' && c <= 'z') return parse_keyword();
+    if (c >= 0x80) {
+      // Если вне строки встретился не-ASCII байт — сначала проверяем валидность UTF-8 (§6.1.13)
+      position bad_pos = pos_;
+      std::string dummy;
+      advance_utf8_char(dummy);
+      throw syntax_error(bad_pos, "недопустимый символ вне строки");
+    }
+    throw syntax_error(pos_, "недопустимый символ (ожидалось значение)");
+  }
+};
+
+} // namespace detail
+
+// ============================================================================
+// Публичный класс reader (обёртка над detail::parser_impl)
+// ============================================================================
+
 class reader {
 public:
   struct options {
-    std::size_t max_depth = 256; // Вариант E = 256: максимальная вложенность контейнеров
+    std::size_t max_depth = 256; // Вариант E = 256
   };
 
   reader() = default;
-explicit reader(options opts) : opts_(opts) {}
+  explicit reader(options opts) : opts_(opts) {}
 
-  // Главный метод разбора текста в дерево узлов
   node parse(std::string_view text) {
-    // TODO (Следующий этап): здесь будет лексер с подсчётом UTF-8 столбцов и рекурсивный парсер
-    (void)text;
-    (void)opts_;
-    return node{};
+    detail::parser_impl parser(text, opts_.max_depth);
+    return parser.parse_root();
   }
 
-  // Перегрузка для чтения из любого входного потока (например, std::ifstream при чтении файла)
   node parse_stream(std::istream& in) {
     std::ostringstream ss;
-    ss << in.rdbuf();       // Перекачиваем весь поток в строковый буфер
-    return parse(ss.str()); // Передаём полученную строку в основной метод parse
+    ss << in.rdbuf();
+    return parse(ss.str());
   }
 
 private:
   options opts_;
 };
+
 
 // ============================================================================
 // 4. ПИСАТЕЛЬ (СЕРИАЛИЗАЦИЯ В ТЕКСТ, Вариант A = 2, D = 0)
