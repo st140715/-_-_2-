@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <iterator>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -253,6 +254,9 @@ public:
       evict_specific_from_ram(label);
     }
 
+    // Если этот ключ ранее был удалён в текущем журнале, новая запись перекрывает старый tombstone
+    journal_tombstones_.erase(label);
+
     entry_meta meta;
     meta.in_summary = false;
     meta.disk_offset = record_offset;
@@ -326,6 +330,112 @@ public:
 
   // Возвращает true, если живых записей нет
   [[nodiscard]] bool empty() const noexcept { return index_.empty(); }
+
+    // ==========================================================================
+  // ИТЕРАТОР И ДИАПАЗОННЫЙ ПРОСМОТР ПО СТАРШИМ 32 БИТАМ МЕТКИ (S = 0, C5, C6)
+  // ==========================================================================
+
+  class iterator {
+  public:
+    using iterator_category = std::forward_iterator_tag;
+    using difference_type = std::ptrdiff_t;
+    using value_type = std::pair<label_type, logger::value_type>;
+    using pointer = const value_type*;
+    using reference = const value_type&;
+
+    iterator() noexcept = default;
+
+    iterator(logger* owner, std::vector<label_type> keys, std::size_t pos)
+        : owner_(owner), keys_(std::move(keys)), pos_(pos) {
+      advance_to_valid();
+    }
+
+    [[nodiscard]] reference operator*() const { return current_; }
+    [[nodiscard]] pointer operator->() const { return &current_; }
+
+    iterator& operator++() {
+      if (pos_ < keys_.size()) {
+        ++pos_;
+        advance_to_valid();
+      }
+      return *this;
+    }
+
+    iterator operator++(int) {
+      iterator tmp = *this;
+      ++(*this);
+      return tmp;
+    }
+
+    [[nodiscard]] bool operator==(const iterator& other) const noexcept {
+      return owner_ == other.owner_ && pos_ == other.pos_;
+    }
+
+  private:
+    // Продвигает позицию до ближайшего ещё живого ключа и подгружает его актуальное значение
+    void advance_to_valid() {
+      if (owner_ == nullptr) {
+        return;
+      }
+      while (pos_ < keys_.size()) {
+        auto val = owner_->read(keys_[pos_]);
+        if (val.has_value()) {
+          current_ = std::make_pair(keys_[pos_], std::move(*val));
+          return;
+        }
+        ++pos_; // Ключ был удалён через erase() после создания итератора — пропускаем (C5)
+      }
+      // Дошли до конца снимка
+      keys_.clear();
+      pos_ = 0;
+      owner_ = nullptr;
+    }
+
+    logger* owner_ = nullptr;
+    std::vector<label_type> keys_;
+    std::size_t pos_ = 0;
+    value_type current_{};
+  };
+
+  // Представление диапазона для range-based for: for (const auto& [k, v] : log.range(prefix))
+  class range_view {
+  public:
+    range_view(logger* owner, std::vector<label_type> keys)
+        : owner_(owner), keys_(std::move(keys)) {}
+
+    [[nodiscard]] iterator begin() const { return iterator(owner_, keys_, 0); }
+    [[nodiscard]] iterator end() const noexcept { return iterator{}; }
+
+  private:
+    logger* owner_;
+    std::vector<label_type> keys_;
+  };
+
+  // Возвращает итератор на начало отсортированной последовательности всех живых записей
+  [[nodiscard]] iterator begin() {
+    std::vector<label_type> snapshot;
+    snapshot.reserve(index_.size());
+    for (const auto& [label, _] : index_) {
+      snapshot.push_back(label);
+    }
+    return iterator(this, std::move(snapshot), 0);
+  }
+
+  [[nodiscard]] iterator end() const noexcept { return iterator{}; }
+
+  // Вариант S = 0: диапазонный просмотр всех записей, у которых старшие 32 бита метки равны prefix_u32
+  [[nodiscard]] range_view range(std::uint32_t prefix_u32) {
+    // Вычисляем границы 64-битного диапазона [prefix << 32, (prefix << 32) | 0xFFFFFFFF]
+    const std::uint64_t low_key = static_cast<std::uint64_t>(prefix_u32) << 32;
+    const std::uint64_t high_key = low_key | 0xFFFFFFFFULL;
+
+    std::vector<label_type> matching;
+    for (auto it = index_.lower_bound(low_key);
+         it != index_.end() && it->first <= high_key; ++it) {
+      matching.push_back(it->first);
+    }
+    return range_view(this, std::move(matching));
+  }
 
   // Возвращает накопленную статистику
   [[nodiscard]] stats statistics() const noexcept { return stats_; }
@@ -834,6 +944,7 @@ public:
       }
       std::string val(reinterpret_cast<const char*>(payload.data() + 13), str_len);
       evict_specific_from_ram(label);
+      journal_tombstones_.erase(label);
       entry_meta meta;
       meta.in_summary = false;
       meta.disk_offset = frame_offset;

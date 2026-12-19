@@ -43,3 +43,6 @@ add_lablog_test(test_fletcher32 tests/test_fletcher32.cpp)
 add_lablog_test(test_journal_and_control tests/test_journal_and_control.cpp)
 
 add_lablog_test(test_clock_summary_compact tests/test_clock_summary_compact.cpp)
+
+add_lablog_test(test_iterators_and_range tests/test_iterators_and_range.cpp)
+add_lablog_test(test_oracle_and_errors tests/test_oracle_and_errors.cpp)
