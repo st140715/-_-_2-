@@ -39,3 +39,5 @@ endfunction()
 
 # Регистрируем тест на Fletcher-32
 add_lablog_test(test_fletcher32 tests/test_fletcher32.cpp)
+
+add_lablog_test(test_journal_and_control tests/test_journal_and_control.cpp)
