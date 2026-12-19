@@ -76,18 +76,13 @@
 * **Хранение данных:** `jilog::node` построен на базе `std::variant` с обёртками `std::unique_ptr` для рекурсивных типов (`list` и `table`). Сырые указатели и ручное управление памятью не используются (RAII).
 * **Таблица и асимптотика (C5, C6):** таблица комбинирует `std::vector<std::pair<std::string, node>>` (сохраняет точный порядок вставки ключей) и `std::unordered_map<std::string, std::size_t>` (обеспечивает поиск и вставку по ключу в среднем за **$O(1)$**).
 
-## Сборка и запуск тестов
+### Сборка и запуск тестов
+
+Основной оценочный сценарий — сборка в режиме `Debug` с включёнными санитайзерами (`ASan` / `UBSan`):
 
 ```bash
-# Обычная сборка
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
 cmake --build build
-
-# Сборка с AddressSanitizer и UndefinedBehaviorSanitizer
-cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
-cmake --build build-asan
-
-# Запуск тестов
 ctest --test-dir build --output-on-failure
 ```
 

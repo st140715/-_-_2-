@@ -773,37 +773,57 @@ explicit writer(options opts) : opts_(opts) {}
 private:
   options opts_;
 
-  // Форматирование вещественного числа по правилу A = 2 (экспоненциальная форма без лишних нулей)
+   // Форматирует число с плавающей точкой по правилу A=2 (научная запись с нормировкой экспоненты)
   static std::string format_double_a2(double val) {
+    // Обрабатываем оба нуля (+0.0 и -0.0): в C++ выражение (-0.0 == 0.0) истинно.
+    // По §4.4 нулевая экспонента e+0 не допускается, поэтому сразу возвращаем канонический вид "0.0".
     if (val == 0.0) {
-      return "0.0e+0";
+      return "0.0";
     }
+
+    // Выделяем стековый буфер достаточного размера для записи double в научном формате.
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.16e", val); // Получаем строку вида "2.5000000000000000e+01"
-    std::string s(buf);
 
-    auto e_pos = s.find('e');
-    std::string mantissa = s.substr(0, e_pos);  // Часть до 'e' ("2.5000000000000000")
-    std::string exp_part = s.substr(e_pos + 1); // Часть после 'e' ("+01")
+    // Переводим число в научную запись (вида "1.500000e+00" или "2.5e+01") с помощью std::to_chars.
+    // В отличие от snprintf, std::to_chars работает быстрее и не зависит от региональной локали (точка всегда '.').
+    // Примечание: если оставить 4-й аргумент (precision) пустым, C++20 выберет кратчайшее точное представление
+    // (shortest round-trip), а если указать точность 16 — сохранится поведение, идентичное "%.16e".
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val, std::chars_format::scientific, 16);
 
-    // Удаляем хвостовые нули после точки, но оставляем хотя бы одну цифру ("2.000" -> "2.0")
-    auto dot_pos = mantissa.find('.');
+    // Формируем std::string из записанного диапазона символов [buf, ptr).
+    std::string s(buf, ptr);
+
+    // Находим позицию символа 'e', который отделяет мантиссу от показателя степени.
+    const auto e_pos = s.find('e');
+
+    // Разделяем строку на две части: мантиссу (до 'e') и экспоненту (всё, что после 'e').
+    std::string mantissa = s.substr(0, e_pos);
+    const std::string exp_part = s.substr(e_pos + 1);
+
+    // Удаляем лишние хвостовые нули в дробной части мантиссы ("1.50000" -> "1.5"),
+    // но оставляем хотя бы одну цифру после десятичной точки ("2.00000" -> "2.0").
+    const auto dot_pos = mantissa.find('.');
     if (dot_pos != std::string::npos) {
       while (mantissa.size() > dot_pos + 2 && mantissa.back() == '0') {
         mantissa.pop_back();
       }
     }
 
-    // Убираем ведущие нули в степени ("+01" -> "+1", "+00" -> "+0")
-    char sign = exp_part[0];
+    // Извлекаем знак экспоненты ('+' или '-') и строку цифр показателя степени.
+    const char sign = exp_part[0];
     std::string digits = exp_part.substr(1);
-    std::size_t first_non_zero = digits.find_first_not_of('0');
+
+    // Ищем первую ненулевую цифру в показателе степени, чтобы убрать ведущие нули ("01" -> "1", "00" -> "0").
+    const std::size_t first_non_zero = digits.find_first_not_of('0');
+
+    // Если все цифры в степени были нулями (например, "00" или "0"), значит экспонента равна нулю.
+    // По §4.4 нулевая экспонента (e0 / e+0 / e-0) запрещена — возвращаем только мантиссу без суффикса 'e...'.
     if (first_non_zero == std::string::npos) {
-      digits = "0";
-    } else {
-      digits = digits.substr(first_non_zero);
+      return mantissa;
     }
 
+    // Если степень ненулевая — отбрасываем ведущие нули ("01" -> "1") и собираем итоговую строку.
+    digits = digits.substr(first_non_zero);
     return mantissa + "e" + sign + digits;
   }
 

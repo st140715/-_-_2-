@@ -1,5 +1,5 @@
+#include "test_utils.hpp"
 #include "jilog.hpp"
-#include <cassert>
 #include <iostream>
 #include <random>
 #include <string>
@@ -22,10 +22,12 @@ void test_byte_convergence() {
       {"null", "null"},
       {"true", "true"},
       {"false", "false"},
-      {"0", "0"},
-      {"-0", "0"},
-      {"1.5", "1.5e+0"},
-      {"25.0", "2.5e+1"},
+      {"0", "0"},         // Целый ноль парсится как целое число -> выводится без точки "0"
+      {"-0", "0"},        // Целый минус ноль -> нормируется в целый "0"
+      {"0.0", "0.0"},     // Дробный ноль (double) -> формат A=2 без нулевой экспоненты e+0
+      {"-0.0", "0.0"},    // Дробный минус ноль (double) -> нормируется в "0.0"
+      {"1.5", "1.5"},     // Дробное число с нулевой степенью -> теперь "1.5" вместо старого "1.5e+0"
+      {"25.0", "2.5e+1"}, // Дробное число с ненулевой степенью -> экспонента e+1 сохраняется
       // é = C3 A9 в UTF-8 (правило D=0 сохраняет байты как есть)
       {"\"\xC3\xA9\"", "\"\xC3\xA9\""},
       {"\"\\u00e9\"", "\"\xC3\xA9\""},
@@ -39,7 +41,7 @@ void test_byte_convergence() {
 
   for (const auto& tc : valid_cases) {
     std::string out = w.dump(r.parse(tc.input));
-    assert(out == tc.expected_bytes);
+    CHECK(out == tc.expected_bytes);
   }
 
   struct error_case {
@@ -66,10 +68,10 @@ void test_byte_convergence() {
       (void)r.parse(ec.input);
     } catch (const syntax_error& e) {
       caught = true;
-      assert(e.where().line == ec.line);
-      assert(e.where().column == ec.col);
+      CHECK(e.where().line == ec.line);
+      CHECK(e.where().column == ec.col);
     }
-    assert(caught);
+    CHECK(caught);
   }
 }
 
@@ -124,3 +126,4 @@ int main(int argc, char** argv) {
   else return 1;
   return 0;
 }
+

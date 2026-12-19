@@ -1,5 +1,5 @@
+#include "test_utils.hpp"
 #include "jilog.hpp"
-#include <cassert>
 #include <iostream>
 #include <string>
 
@@ -36,7 +36,7 @@ void control_doc_1() {
       "  \"ok\": true\n"
       "}\n";
 
-  assert(actual == expected);
+  CHECK(actual == expected);
 }
 
 // Обязательный тест control_doc_2 (§5.1, §6.1.9)
@@ -53,12 +53,12 @@ void control_doc_2() {
   } catch (const syntax_error& e) {
     caught = true;
     // Проверяем точную координату: строка 2, столбец 9
-    assert(e.where().line == 2);
-    assert(e.where().column == 9);
+    CHECK(e.where().line == 2);
+    CHECK(e.where().column == 9);
     std::string msg = e.what();
-    assert(msg.find("ЖИ-1: строка 2, столбец 9:") == 0);
+    CHECK(msg.find("ЖИ-1: строка 2, столбец 9:") == 0);
   }
-  assert(caught);
+  CHECK(caught);
 }
 
 // Golden-набор g1-g7 (§5.2, §6.1.19)
@@ -67,13 +67,13 @@ void golden_set() {
   writer compact;
   writer pretty({.pretty = true, .indent = 2});
 
-  assert(compact.dump(r.parse("null")) == "null");
-  assert(compact.dump(r.parse("true")) == "true");
-  assert(compact.dump(r.parse("[]")) == "[]");
-  assert(compact.dump(r.parse("{}")) == "{}");
-  assert(compact.dump(r.parse("\"A\\n\\\\\"")) == "\"A\\n\\\\\"");
-  assert(compact.dump(r.parse("\"\\/\"")) == "\"/\"");
-  assert(compact.dump(r.parse("-12")) == "-12");
+  CHECK(compact.dump(r.parse("null")) == "null");
+  CHECK(compact.dump(r.parse("true")) == "true");
+  CHECK(compact.dump(r.parse("[]")) == "[]");
+  CHECK(compact.dump(r.parse("{}")) == "{}");
+  CHECK(compact.dump(r.parse("\"A\\n\\\\\"")) == "\"A\\n\\\\\"");
+  CHECK(compact.dump(r.parse("\"\\/\"")) == "\"/\"");
+  CHECK(compact.dump(r.parse("-12")) == "-12");
 
   std::string g4_expected =
       "{\n"
@@ -83,7 +83,7 @@ void golden_set() {
       "  ],\n"
       "  \"b\": null\n"
       "}\n";
-  assert(pretty.dump(r.parse("{\"a\":[1,2],\"b\":null}")) == g4_expected);
+  CHECK(pretty.dump(r.parse("{\"a\":[1,2],\"b\":null}")) == g4_expected);
 }
 
 // Проверка контракта C5: 100 000 ключей в таблице за O(1)
@@ -92,9 +92,9 @@ void table_100k_perf() {
   for (int i = 0; i < 100000; ++i) {
     tbl.insert("key_" + std::to_string(i), i);
   }
-  assert(tbl.size() == 100000);
-  assert(tbl["key_0"].as_int() == 0);
-  assert(tbl["key_99999"].as_int() == 99999);
+  CHECK(tbl.size() == 100000);
+  CHECK(tbl["key_0"].as_int() == 0);
+  CHECK(tbl["key_99999"].as_int() == 99999);
 }
 
 int main(int argc, char** argv) {

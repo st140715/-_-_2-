@@ -1,5 +1,5 @@
+#include "test_utils.hpp"
 #include "jilog.hpp"
-#include <cassert>
 #include <iostream>
 
 int main() {
@@ -12,21 +12,21 @@ int main() {
 
   node copy = original;
   copy.insert("sensor", "changed");
-  assert(original["sensor"].as_text() == "t-04");
-  assert(copy["sensor"].as_text() == "changed");
+  CHECK(original["sensor"].as_text() == "t-04");
+  CHECK(copy["sensor"].as_text() == "changed");
 
   // 2. Тест перемещения (тест 25, контракт C1)
   node moved = std::move(copy);
-  assert(copy.is_blank());
-  assert(moved["sensor"].as_text() == "changed");
+  CHECK(copy.is_blank());
+  CHECK(moved["sensor"].as_text() == "changed");
 
   // 3. Тест правила B = 0 и порядка ключей
   node tbl = node::make_table();
   tbl.insert("first", 1);
   tbl.insert("second", 2);
   tbl.insert("first", 10);
-  assert(tbl.size() == 2);
-  assert(tbl["first"].as_int() == 10);
+  CHECK(tbl.size() == 2);
+  CHECK(tbl["first"].as_int() == 10);
 
   // 4. Тест writer (pretty режим по варианту A=2, D=0)
   node root = node::make_table();
@@ -51,7 +51,7 @@ int main() {
       "  ],\n"
       "  \"unit\": \"°K\"\n"
       "}\n";
-  assert(dumped == expected);
+  CHECK(dumped == expected);
 
   // 5. Тест ошибок доступа (тест 26)
   bool caught = false;
@@ -60,7 +60,7 @@ int main() {
   } catch (const type_error&) {
     caught = true;
   }
-  assert(caught);
+  CHECK(caught);
 
   std::cout << "Все базовые тесты node и writer прошли успешно!\n";
   return 0;
