@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -78,11 +79,18 @@ public:
     bench(bench&&) = delete;
     bench& operator=(bench&&) = delete;
 
+    // Блокирующий многопоточный прогон до исчерпания max_steps,
+    // вызова stop() из другого потока или возникновения numerics_error.
     void run(std::size_t max_steps);
+
+    // Кооперативный останов из другого потока (контракт C5):
+    // устанавливает атомарный флаг, текущий шаг завершается штатно на барьере.
     void stop() noexcept;
 
+    // Запись текущего кадра в бинарный файл WBCH (доступно только вне активного run()).
     void snapshot(const std::filesystem::path& file) const;
 
+    // Доступ к текущему слою поля (доступно только вне активного run()).
     const std::vector<double>& field() const;
     std::size_t steps_done() const noexcept;
 
@@ -96,13 +104,18 @@ public:
     metrics stats() const;
 
 private:
-    struct impl;
-    // Используем PIMPL или прямые поля — детали синхронизации в src/wavebench.cpp
     config cfg_;
     std::size_t steps_done_ = 0;
     std::vector<double> u_prev_;
     std::vector<double> u_curr_;
     std::vector<double> u_next_;
+
+    // Атомарные флаги синхронизации состояния стенда (контракты C3, C5, C6):
+    // - running_: защищает от одновременного вызова run(), а также от чтения field()/snapshot()
+    //   во время активных вычислений (контракт C6).
+    // - stop_requested_: флаг кнопки stop(), проверяется на барьере в конце каждого шага (C5).
+    std::atomic<bool> running_{false};
+    std::atomic<bool> stop_requested_{false};
 };
 
 } // namespace wavebench
