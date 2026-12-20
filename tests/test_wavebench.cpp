@@ -1,3 +1,8 @@
+#include <chrono>
+#include <future>
+#include <latch>
+#include <limits>
+#include <thread>
 #include <cmath>
 #include <numbers>
 
@@ -411,4 +416,275 @@ TEST_CASE("8. second-order convergence on periodic standing wave (T = 2)") {
 
 int main() {
     return test_fw::run_all();
+}
+
+// ============================================================================
+// ШАГИ 5–7 РОАДМАПА: МНОГОПОТОЧНАЯ КОРРЕКТНОСТЬ (ТЕСТЫ 4, 10, 11, 12, 13, 14, 16)
+// ============================================================================
+
+// Обязательный тест 4: многопоточный прогон (200 шагов, сетка 256x256, декомпозиция G = 1
+// и несколько конфигураций потоков W) обязан совпадать с серийным оракулом БИТ-В-БИТ.
+TEST_CASE("4. multi-threaded 256x256 run matches serial oracle bit-for-bit") {
+    const std::size_t gw = 256;
+    const std::size_t gh = 256;
+    const double rho = 0.5;
+    const std::size_t steps = 200;
+
+    auto init = [](double x, double y) {
+        return 0.4 * std::sin(2.0 * std::numbers::pi * x) * std::sin(4.0 * std::numbers::pi * y) +
+               0.15 * std::cos(6.0 * std::numbers::pi * x);
+    };
+
+    // Эталонный однопоточный расчёт
+    test_oracle::serial_solver oracle(gw, gh, rho, 0.0, boundary_type::periodic, init);
+    oracle.run(steps);
+
+    // Проверяем на 2, 4 (твой вариант W = 0) и 7 (нечётное число потоков) потоках
+    for (std::size_t threads : {std::size_t{2}, std::size_t{4}, std::size_t{7}}) {
+        config cfg;
+        cfg.grid_w = gw;
+        cfg.grid_h = gh;
+        cfg.rho = rho;
+        cfg.gamma = 0.0;
+        cfg.boundary = boundary_type::periodic;
+        cfg.num_threads = threads;
+        cfg.snapshot_interval = 0;
+        cfg.initial = init;
+
+        bench b(cfg);
+        b.run(steps);
+
+        const auto& actual = b.field();
+        CHECK(actual.size() == oracle.u_curr.size());
+        for (std::size_t idx = 0; idx < actual.size(); ++idx) {
+            // Строгое побитовое сравнение без допусков (инвариант §2 и C1)
+            CHECK(actual[idx] == oracle.u_curr[idx]);
+        }
+    }
+}
+
+// Обязательный тест 10: критерий останова S для варианта v = 5 (S = 0 — только лимит шагов).
+// В отличие от S = 1, при S = 0 даже при сверхмалой амплитуде (1e-12) стенд не прерывает
+// вычисления досрочно и выполняет ровно max_steps шагов.
+TEST_CASE("10. stop criterion S = 0 runs strictly until max_steps") {
+    config cfg;
+    cfg.grid_w = 16;
+    cfg.grid_h = 16;
+    cfg.rho = 0.5;
+    cfg.gamma = 0.0;
+    cfg.boundary = boundary_type::periodic;
+    cfg.num_threads = 4;
+    cfg.snapshot_interval = 0;
+    cfg.initial = [](double x, double y) {
+        return 1e-12 * std::sin(2.0 * std::numbers::pi * x) * std::sin(2.0 * std::numbers::pi * y);
+    };
+
+    bench b(cfg);
+    b.run(35);
+    CHECK(b.steps_done() == 35);
+}
+
+// Обязательный тест 11: кооперативный останов кнопкой stop() из другого потока (контракт C5)
+// и проверка запрета доступа к field() во время активного run() (контракт C6).
+TEST_CASE("11. cooperative stop() from another thread finishes cleanly within timeout") {
+    std::latch started(1);
+    std::atomic<bool> notified{false};
+
+    config cfg;
+    cfg.grid_w = 64;
+    cfg.grid_h = 64;
+    cfg.rho = 0.5;
+    cfg.num_threads = 4;
+    cfg.snapshot_interval = 0;
+    cfg.initial = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::cos(2.0 * std::numbers::pi * y);
+    };
+    // Используем fault_hook как точку уведомления о том, что шаги реально пошли
+    cfg.fault_hook = [&](std::size_t step, std::size_t /*region_id*/, std::vector<double>&) {
+        if (step >= 5 && !notified.exchange(true)) {
+            started.count_down();
+        }
+    };
+
+    bench b(cfg);
+
+    // Запускаем очень длинный прогон (100 000 шагов) в отдельном потоке
+    auto fut = std::async(std::launch::async, [&]() { b.run(100000); });
+
+    // Ждём старта вычислений через std::latch (без sleep-гонок, §5.3)
+    started.wait();
+
+    // Контракт C6: попытка вызвать field() во время активного run() должна бросить error
+    CHECK_THROWS_AS(b.field(), error);
+
+    // Нажимаем кооперативную кнопку stop()
+    b.stop();
+
+    // Таймаут-проверка (§5.3): прогон обязан завершиться быстрее 10 секунд
+    const auto status = fut.wait_for(std::chrono::seconds(10));
+    CHECK(status == std::future_status::ready);
+    fut.get(); // Пробрасываем исключения, если они были
+
+    const std::size_t done = b.steps_done();
+    CHECK(done >= 5);
+    CHECK(done < 100000);
+
+    // После остановки кадр обязан быть полностью согласованным: сравниваем с оракулом на done шагах
+    test_oracle::serial_solver oracle(
+        cfg.grid_w, cfg.grid_h, cfg.rho, cfg.gamma, cfg.boundary, cfg.initial);
+    oracle.run(done);
+
+    const auto& f = b.field();
+    for (std::size_t idx = 0; idx < f.size(); ++idx) {
+        CHECK(f[idx] == oracle.u_curr[idx]);
+    }
+}
+
+// Обязательный тест 12: численная авария (инъекция NaN через fault_hook) -> numerics_error
+// с указанием области и шага; все потоки завершаются без дедлока (контракт C4).
+TEST_CASE("12. NaN injection throws numerics_error with region and step without deadlock") {
+    const std::size_t target_step = 7;
+    const std::size_t target_region = 2;
+
+    config cfg;
+    cfg.grid_w = 32;
+    cfg.grid_h = 32;
+    cfg.rho = 0.5;
+    cfg.num_threads = 4;
+    cfg.blocks_x = 2;
+    cfg.blocks_y = 2; // 4 области: 0, 1, 2, 3
+    cfg.snapshot_interval = 0;
+    cfg.initial = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::sin(2.0 * std::numbers::pi * y);
+    };
+
+    // Внедряем quiet_NaN в один из узлов области target_region на шаге target_step
+    cfg.fault_hook = [&](std::size_t step, std::size_t region_id, std::vector<double>& next_layer) {
+        if (step == target_step && region_id == target_region) {
+            // Область 2 в сетке 2x2 на поле 32x32 занимает [0, 16) x [16, 32)
+            const std::size_t bad_idx = 20 * 32 + 5; // узел (i = 5, j = 20)
+            next_layer[bad_idx] = std::numeric_limits<double>::quiet_NaN();
+        }
+    };
+
+    auto fut = std::async(std::launch::async, [&]() {
+        bench b(cfg);
+        b.run(20);
+    });
+
+    // Таймаут-тест на отсутствие зависания на барьере при аварии в одном из потоков
+    const auto status = fut.wait_for(std::chrono::seconds(10));
+    CHECK(status == std::future_status::ready);
+
+    bool caught_numerics = false;
+    try {
+        fut.get();
+    } catch (const numerics_error& e) {
+        caught_numerics = true;
+        CHECK(e.step() == target_step);
+        CHECK(e.region() == target_region);
+        CHECK(e.node_i() == 5);
+        CHECK(e.node_j() == 20);
+    }
+    CHECK(caught_numerics);
+}
+
+// Обязательный тест 13 (контракт C8): любые соотношения числа областей и потоков
+// (областей больше чем потоков; потоков больше чем областей; 1 поток на много областей)
+// работают корректно и не зависают.
+TEST_CASE("13. arbitrary regions vs threads ratios (C8) do not deadlock") {
+    auto init = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::cos(2.0 * std::numbers::pi * y);
+    };
+
+    test_oracle::serial_solver oracle(24, 18, 0.45, 0.0, boundary_type::periodic, init);
+    oracle.run(15);
+
+    struct combo {
+        std::size_t threads;
+        std::size_t bx;
+        std::size_t by;
+    };
+
+    const std::vector<combo> cases = {
+        {2, 4, 4}, // 16 областей на 2 потока (областей >> потоков)
+        {8, 2, 1}, // 2 области на 8 потоков (потоков >> областей, 6 потоков холостые)
+        {1, 3, 3}, // 9 областей на 1 поток
+        {5, 3, 2}  // 6 областей на 5 потоков (неровный остаток областей и некратная сетка)
+    };
+
+    for (const auto& c : cases) {
+        auto fut = std::async(std::launch::async, [&]() {
+            config cfg;
+            cfg.grid_w = 24;
+            cfg.grid_h = 18;
+            cfg.rho = 0.45;
+            cfg.num_threads = c.threads;
+            cfg.blocks_x = c.bx;
+            cfg.blocks_y = c.by;
+            cfg.snapshot_interval = 0;
+            cfg.initial = init;
+
+            bench b(cfg);
+            b.run(15);
+
+            for (std::size_t idx = 0; idx < b.field().size(); ++idx) {
+                CHECK(b.field()[idx] == oracle.u_curr[idx]);
+            }
+        });
+
+        const auto status = fut.wait_for(std::chrono::seconds(10));
+        CHECK(status == std::future_status::ready);
+        fut.get();
+    }
+}
+
+// Обязательный тест 14 (контракт C7): останов и повторный вызов run() дают
+// бит-в-бит тот же результат, что и непрерывный прогон.
+TEST_CASE("14. repeated run() calls match continuous run bit-for-bit (C7)") {
+    auto init = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::sin(2.0 * std::numbers::pi * y);
+    };
+
+    test_oracle::serial_solver oracle(40, 30, 0.48, 0.0, boundary_type::periodic, init);
+    oracle.run(60);
+
+    config cfg;
+    cfg.grid_w = 40;
+    cfg.grid_h = 30;
+    cfg.rho = 0.48;
+    cfg.num_threads = 4;
+    cfg.snapshot_interval = 0;
+    cfg.initial = init;
+
+    bench b(cfg);
+    b.run(15);
+    b.run(25);
+    b.run(20); // Итого 15 + 25 + 20 = 60 шагов
+
+    CHECK(b.steps_done() == 60);
+    for (std::size_t idx = 0; idx < b.field().size(); ++idx) {
+        CHECK(b.field()[idx] == oracle.u_curr[idx]);
+    }
+}
+
+// Обязательный тест 16: согласованность метрик steps_done() и stats().
+TEST_CASE("16. metrics steps_done() and stats() consistency") {
+    config cfg;
+    cfg.grid_w = 16;
+    cfg.grid_h = 16;
+    cfg.rho = 0.5;
+    cfg.num_threads = 4;
+    cfg.snapshot_interval = 0;
+    cfg.initial = [](double x, double y) { return x + y; };
+
+    bench b(cfg);
+    CHECK(b.steps_done() == 0);
+    CHECK(b.stats().steps == 0);
+    CHECK(b.stats().threads == 4);
+
+    b.run(12);
+    CHECK(b.steps_done() == 12);
+    CHECK(b.stats().steps == 12);
+    CHECK(b.stats().threads == 4);
 }
