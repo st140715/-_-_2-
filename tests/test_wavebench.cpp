@@ -5,7 +5,9 @@
 #include <thread>
 #include <cmath>
 #include <numbers>
+#include <fstream>
 
+#include "wavebench/snapshot.hpp"
 #include "oracle.hpp"
 #include "test_utils.hpp"
 #include "wavebench/wavebench.hpp"
@@ -413,6 +415,58 @@ TEST_CASE("8. second-order convergence on periodic standing wave (T = 2)") {
     CHECK(ratio > 3.7 && ratio < 4.3);
 }
 
+// Обязательный тест 15: бинарный формат снимка WBCH (§3.4) — проверка magic, версии,
+// размеров, контрольной суммы CRC32, раунд-трипа и автосохранения каждые K = 8 шагов.
+TEST_CASE("15. WBCH snapshot format round-trip, CRC32 validation and K=8 periodic frames") {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "wavebench_test_snapshots";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    config cfg;
+    cfg.grid_w = 16;
+    cfg.grid_h = 12;
+    cfg.rho = 0.5;
+    cfg.num_threads = 4;
+    cfg.snapshot_interval = 8; // Вариант v = 5: K = 8
+    cfg.snapshot_dir = tmp_dir;
+    cfg.initial = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::cos(2.0 * std::numbers::pi * y);
+    };
+
+    bench b(cfg);
+    b.run(16); // Должны автоматически создаться frame_0008.bin и frame_0016.bin
+
+    const auto frame8 = tmp_dir / "frame_0008.bin";
+    const auto frame16 = tmp_dir / "frame_0016.bin";
+    CHECK(std::filesystem::exists(frame8));
+    CHECK(std::filesystem::exists(frame16));
+
+    // Явный вызов snapshot() и раунд-трип чтения
+    const auto manual_snap = tmp_dir / "manual.bin";
+    b.snapshot(manual_snap);
+
+    const auto parsed = detail::read_snapshot(manual_snap);
+    CHECK(parsed.version == 1);
+    CHECK(parsed.grid_w == 16);
+    CHECK(parsed.grid_h == 12);
+    CHECK(parsed.step == 16);
+    CHECK(parsed.field.size() == b.field().size());
+    for (std::size_t idx = 0; idx < parsed.field.size(); ++idx) {
+        CHECK(parsed.field[idx] == b.field()[idx]); // Побитовый раунд-трип
+    }
+
+    // Проверка обнаружения повреждения данных (битый байт в середине файла -> error по CRC32)
+    {
+        std::fstream corrupt(manual_snap, std::ios::binary | std::ios::in | std::ios::out);
+        corrupt.seekp(30, std::ios::beg);
+        char bad_byte = static_cast<char>(0xFF);
+        corrupt.write(&bad_byte, 1);
+    }
+    CHECK_THROWS_AS(detail::read_snapshot(manual_snap), error);
+
+    std::filesystem::remove_all(tmp_dir);
+}
 
 int main() {
     return test_fw::run_all();
