@@ -468,6 +468,103 @@ TEST_CASE("15. WBCH snapshot format round-trip, CRC32 validation and K=8 periodi
     std::filesystem::remove_all(tmp_dir);
 }
 
+// ============================================================================
+// ШАГ 9 РОАДМАПА: СТРЕСС-ТЕСТ (TSAN/ASAN) И БЕНЧМАРК ПРОИЗВОДИТЕЛЬНОСТИ (17, 18)
+// ============================================================================
+
+// Обязательный тест 17: стресс-тест многопоточности (16 потоков x 1000 шагов)
+// для проверки отсутствия гонок данных под ThreadSanitizer (-fsanitize=thread)
+// и утечек/выходов за границы памяти под AddressSanitizer (-fsanitize=address,undefined).
+TEST_CASE("17. stress test: 16 threads x 1000 steps (TSAN/ASan target)") {
+    const std::size_t gw = 128;
+    const std::size_t gh = 128;
+    const double rho = 0.5;
+    const std::size_t steps = 1000;
+
+    auto init = [](double x, double y) {
+        return 0.3 * std::sin(2.0 * std::numbers::pi * x) * std::cos(2.0 * std::numbers::pi * y);
+    };
+
+    config cfg;
+    cfg.grid_w = gw;
+    cfg.grid_h = gh;
+    cfg.rho = rho;
+    cfg.gamma = 0.0;
+    cfg.boundary = boundary_type::periodic;
+    cfg.num_threads = 16; // Высокая конкуренция за барьер и общие буферы
+    cfg.blocks_x = 4;
+    cfg.blocks_y = 4;
+    cfg.snapshot_interval = 0;
+    cfg.initial = init;
+
+    bench b(cfg);
+    b.run(steps);
+
+    CHECK(b.steps_done() == steps);
+
+    // Сверяем с эталоном для гарантии отсутствия тихих гонок данных
+    test_oracle::serial_solver oracle(gw, gh, rho, 0.0, boundary_type::periodic, init);
+    oracle.run(steps);
+
+    const auto& f = b.field();
+    for (std::size_t idx = 0; idx < f.size(); ++idx) {
+        CHECK(f[idx] == oracle.u_curr[idx]);
+    }
+}
+
+// Обязательный тест 18: бенчмарк на сетке 512x512 — замер времени T(1), T(W),
+// ускорения S(W) = T(1) / T(W) и пропускной способности в МГУ/с (мега-узло-шагов в секунду).
+TEST_CASE("18. benchmark 512x512: speedup T(1)/T(W) and throughput (MNU/s)") {
+    const std::size_t gw = 512;
+    const std::size_t gh = 512;
+    const std::size_t steps = 200;
+    const double total_node_steps =
+        static_cast<double>(gw) * static_cast<double>(gh) * static_cast<double>(steps);
+
+    auto init = [](double x, double y) {
+        return std::sin(2.0 * std::numbers::pi * x) * std::sin(2.0 * std::numbers::pi * y);
+    };
+
+    auto measure_run = [&](std::size_t threads) -> double {
+        config cfg;
+        cfg.grid_w = gw;
+        cfg.grid_h = gh;
+        cfg.rho = 0.5;
+        cfg.gamma = 0.0;
+        cfg.boundary = boundary_type::periodic;
+        cfg.num_threads = threads;
+        cfg.snapshot_interval = 0;
+        cfg.initial = init;
+
+        bench b(cfg);
+        const auto t0 = std::chrono::steady_clock::now();
+        b.run(steps);
+        const auto t1 = std::chrono::steady_clock::now();
+
+        CHECK(b.steps_done() == steps);
+        return std::chrono::duration<double>(t1 - t0).count();
+    };
+
+    const double t1 = measure_run(1);
+    const double t2 = measure_run(2);
+    const double t4 = measure_run(4); // Вариант v = 5: W = 0 -> 4 потока
+
+    const double mnu_1 = (total_node_steps / t1) / 1e6;
+    const double mnu_2 = (total_node_steps / t2) / 1e6;
+    const double mnu_4 = (total_node_steps / t4) / 1e6;
+
+    std::cout << "  [BENCH 512x512 x " << steps << " steps]\n"
+              << "    1 thread : " << t1 << " s (" << mnu_1 << " MNU/s, speedup = 1.00x)\n"
+              << "    2 threads: " << t2 << " s (" << mnu_2 << " MNU/s, speedup = " << (t1 / t2)
+              << "x)\n"
+              << "    4 threads: " << t4 << " s (" << mnu_4 << " MNU/s, speedup = " << (t1 / t4)
+              << "x)\n";
+
+    CHECK(t1 > 0.0);
+    CHECK(t4 > 0.0);
+}
+
+
 int main() {
     return test_fw::run_all();
 }
